@@ -1,0 +1,367 @@
+import { useState, useEffect } from 'react';
+import { VideoUpload } from './components/VideoUpload';
+import { LeftSidebar } from './components/LeftSidebar';
+import { MainPreview } from './components/MainPreview';
+import { RightSidebar } from './components/RightSidebar';
+import { ExportPanel } from './components/ExportPanel';
+import { SpriteAnalyzer } from './components/SpriteAnalyzer';
+import { Frame, SpriteSheetSettings } from './types';
+import { extractFrames, removeBackground, areFramesSimilar } from './utils';
+import { Loader2, Film, Download, X } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+
+export default function App() {
+  const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [frames, setFrames] = useState<Frame[]>([]);
+  const [originalFrames, setOriginalFrames] = useState<Frame[]>([]);
+  const [isExtracting, setIsExtracting] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [lastSelectedId, setLastSelectedId] = useState<string | null>(null);
+  const [focusedFrameId, setFocusedFrameId] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<'editor' | 'analyzer'>('editor');
+  const [showExport, setShowExport] = useState(false);
+  const [history, setHistory] = useState<{ frames: Frame[], selectedIds: Set<string> }[]>([]);
+  
+  const [settings, setSettings] = useState<SpriteSheetSettings>({
+    fps: 12,
+    columns: 8,
+    frameSize: { width: 256, height: 256 },
+    padding: 2,
+    anchor: 'center',
+    customPivot: { x: 0.5, y: 0.5 },
+    removeBackground: false,
+    bgThreshold: 10,
+    duplicateSensitivity: 0.005,
+    stabilize: true,
+    exportFormat: 'generic',
+    
+    // Pro UI Settings
+    chromaColor: '#53914d',
+    chromaTolerance: 80,
+    edgeChromaPasses: 3,
+    edgeSmooth: 2.5,
+    previewMode: 'animation',
+    aspectRatio: 'fit',
+    offset: { x: 0, y: 0 },
+    previewBgColor: 'transparent',
+    zoom: 100,
+    frameGridSize: 80,
+    
+    // Analyzer Settings
+    showGrid: true,
+    analyzerZoom: 100,
+    guideMode: 'none',
+    guidePosition: { x: 50, y: 50 },
+    showOnionSkin: false,
+    onionOpacity: 50
+  });
+
+  const handleVideoSelect = async (file: File) => {
+    setVideoFile(file);
+    setIsExtracting(true);
+    setProgress(0);
+    try {
+      const extracted = await extractFrames(file, settings.fps, 0, 999, (p) => setProgress(p));
+      setFrames(extracted);
+      setOriginalFrames(extracted);
+      setSelectedIds(new Set(extracted.map(f => f.id)));
+      if (extracted.length > 0) setFocusedFrameId(extracted[0].id);
+    } catch (error) {
+      console.error('Extraction failed:', error);
+    } finally {
+      setIsExtracting(false);
+    }
+  };
+
+  const toggleSelect = (id: string, shiftKey?: boolean) => {
+    pushToHistory();
+    const next = new Set(selectedIds);
+    
+    if (shiftKey && lastSelectedId) {
+      const allIds = frames.map(f => f.id);
+      const startIdx = allIds.indexOf(lastSelectedId);
+      const endIdx = allIds.indexOf(id);
+      
+      if (startIdx !== -1 && endIdx !== -1) {
+        const [min, max] = [Math.min(startIdx, endIdx), Math.max(startIdx, endIdx)];
+        const rangeIds = allIds.slice(min, max + 1);
+        
+        // If the clicked item is already selected, we deselect the range
+        // Otherwise we select the range
+        const shouldSelect = !selectedIds.has(id);
+        rangeIds.forEach(rangeId => {
+          if (shouldSelect) next.add(rangeId);
+          else next.delete(rangeId);
+        });
+      }
+    } else {
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+    }
+    
+    setSelectedIds(next);
+    setLastSelectedId(id);
+  };
+
+  const pushToHistory = () => {
+    setHistory(prev => [...prev.slice(-19), { frames: [...frames], selectedIds: new Set(selectedIds) }]); // Keep last 20 states
+  };
+
+  const undo = () => {
+    if (history.length === 0) return;
+    const prevState = history[history.length - 1];
+    setFrames(prevState.frames);
+    setSelectedIds(prevState.selectedIds);
+    setHistory(prev => prev.slice(0, -1));
+  };
+
+  const deleteSelected = () => {
+    pushToHistory();
+    setFrames(frames.filter(f => !selectedIds.has(f.id)));
+    setSelectedIds(new Set());
+  };
+
+  const keepOnlySelected = () => {
+    pushToHistory();
+    setFrames(frames.filter(f => selectedIds.has(f.id)));
+    setSelectedIds(new Set());
+  };
+
+  const updateDuration = (id: string, delta: number) => {
+    pushToHistory();
+    setFrames(frames.map(f => {
+      if (f.id === id) {
+        return { ...f, durationMultiplier: Math.max(1, f.durationMultiplier + delta) };
+      }
+      return f;
+    }));
+  };
+
+  const updateFrameOffset = (id: string, x: number, y: number) => {
+    pushToHistory();
+    setFrames(frames.map(f => {
+      if (f.id === id) {
+        return { ...f, offset: { x: f.offset.x + x, y: f.offset.y + y } };
+      }
+      return f;
+    }));
+  };
+
+  // Expose setActiveView to window for ExportPanel access
+  useEffect(() => {
+    (window as any).setActiveView = setActiveView;
+    (window as any).setFocusedFrameId = setFocusedFrameId;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'z') {
+        e.preventDefault();
+        undo();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [history, frames]);
+
+  if (activeView === 'analyzer') {
+    return (
+      <SpriteAnalyzer
+        frames={frames.filter(f => selectedIds.has(f.id))}
+        settings={settings}
+        focusedFrameId={focusedFrameId}
+        onBack={() => setActiveView('editor')}
+        onSettingsChange={setSettings}
+        onUpdateFrameOffset={updateFrameOffset}
+        onFocusFrame={setFocusedFrameId}
+        onUndo={undo}
+        canUndo={history.length > 0}
+      />
+    );
+  }
+
+  const selectAll = () => {
+    pushToHistory();
+    setSelectedIds(new Set(frames.map(f => f.id)));
+  };
+  const deselectAll = () => {
+    pushToHistory();
+    setSelectedIds(new Set());
+  };
+  const restoreAll = () => setFrames([...originalFrames]);
+  const handleStartOver = () => {
+    setVideoFile(null);
+    setFrames([]);
+    setOriginalFrames([]);
+    setSelectedIds(new Set());
+    setHistory([]);
+  };
+
+  const handleRemoveBackground = async () => {
+    pushToHistory();
+    setIsProcessing(true);
+    const processed = await Promise.all(frames.map(f => 
+      removeBackground(
+        f, 
+        settings.chromaColor, 
+        settings.chromaTolerance,
+        settings.edgeChromaPasses,
+        settings.edgeSmooth
+      )
+    ));
+    setFrames(processed);
+    setIsProcessing(false);
+  };
+
+  return (
+    <div className="h-screen w-screen bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden selection:bg-purple-500/30">
+      <AnimatePresence mode="wait">
+        {!videoFile ? (
+          <motion.div
+            key="upload"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="flex-1 flex flex-col items-center justify-center p-6 text-center"
+          >
+            <div className="mb-12 space-y-4">
+              <div className="w-20 h-20 bg-purple-600 rounded-3xl flex items-center justify-center shadow-2xl shadow-purple-600/20 mx-auto mb-6">
+                <Film className="text-white" size={40} />
+              </div>
+              <h1 className="text-5xl font-black tracking-tighter text-white">
+                AutoSprite <span className="text-purple-500">V2</span>
+              </h1>
+              <p className="text-zinc-400 max-w-md mx-auto text-lg">
+                The professional tool for turning MP4 videos into high-performance game spritesheets.
+              </p>
+            </div>
+            <VideoUpload onVideoSelect={handleVideoSelect} />
+            
+            <div className="mt-16 flex items-center gap-12 text-[10px] font-bold text-zinc-600 uppercase tracking-[0.2em]">
+              <span className="flex items-center gap-2"><div className="w-1 h-1 bg-purple-500 rounded-full" /> Client Side</span>
+              <span className="flex items-center gap-2"><div className="w-1 h-1 bg-purple-500 rounded-full" /> No Uploads</span>
+              <span className="flex items-center gap-2"><div className="w-1 h-1 bg-purple-500 rounded-full" /> Pro Export</span>
+            </div>
+          </motion.div>
+        ) : isExtracting ? (
+          <motion.div
+            key="extracting"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="flex-1 flex flex-col items-center justify-center space-y-8"
+          >
+            <div className="relative">
+              <Loader2 className="animate-spin text-purple-500" size={64} />
+              <div className="absolute inset-0 blur-2xl bg-purple-500/20 animate-pulse" />
+            </div>
+            <div className="text-center space-y-3">
+              <h3 className="text-2xl font-bold tracking-tight">Extracting Frames...</h3>
+              <p className="text-zinc-500 text-sm font-medium">Processing {videoFile.name}</p>
+            </div>
+            <div className="w-80 h-2 bg-zinc-900 rounded-full overflow-hidden border border-zinc-800 shadow-inner">
+              <motion.div 
+                className="h-full bg-gradient-to-r from-purple-600 to-indigo-600 shadow-[0_0_20px_rgba(147,51,234,0.5)]"
+                initial={{ width: 0 }}
+                animate={{ width: `${progress * 100}%` }}
+              />
+            </div>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="editor"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            className="flex-1 flex overflow-hidden"
+          >
+            <LeftSidebar 
+              settings={settings} 
+              onSettingsChange={setSettings} 
+              onStartOver={handleStartOver}
+              onRemoveBackground={handleRemoveBackground}
+              onUndo={undo}
+              canUndo={history.length > 0}
+              isProcessing={isProcessing}
+            />
+            
+            <MainPreview 
+              frames={frames} 
+              selectedIds={selectedIds} 
+              focusedFrameId={focusedFrameId}
+              settings={settings}
+              onSettingsChange={setSettings}
+              onClose={handleStartOver}
+            />
+            
+            <RightSidebar 
+              frames={frames}
+              selectedIds={selectedIds}
+              focusedFrameId={focusedFrameId}
+              settings={settings}
+              videoFile={videoFile}
+              onToggleSelect={toggleSelect}
+              onFocusFrame={setFocusedFrameId}
+              onDeleteSelected={deleteSelected}
+              onKeepOnlySelected={keepOnlySelected}
+              onSelectAll={selectAll}
+              onDeselectAll={deselectAll}
+              onRestore={restoreAll}
+              onUpdateDuration={updateDuration}
+              onSettingsChange={setSettings}
+              onClearAll={handleStartOver}
+            />
+
+            {/* Floating Export Button */}
+            <button 
+              onClick={() => setShowExport(true)}
+              className="absolute bottom-8 right-88 w-14 h-14 bg-purple-600 hover:bg-purple-500 text-white rounded-full shadow-2xl shadow-purple-600/40 flex items-center justify-center transition-all hover:scale-110 active:scale-95 z-50"
+            >
+              <Download size={24} />
+            </button>
+
+            {/* Export Modal */}
+            <AnimatePresence>
+              {showExport && (
+                <div className="fixed inset-0 z-[100] flex items-center justify-center p-6">
+                  <motion.div 
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    onClick={() => setShowExport(false)}
+                    className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+                  />
+                  <motion.div 
+                    initial={{ opacity: 0, scale: 0.9, y: 20 }}
+                    animate={{ opacity: 1, scale: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.9, y: 20 }}
+                    className="relative w-full max-w-2xl bg-zinc-900 border border-zinc-800 rounded-3xl shadow-2xl overflow-hidden"
+                  >
+                    <div className="p-6 border-b border-zinc-800 flex items-center justify-between bg-zinc-950/50">
+                      <h2 className="text-xl font-bold flex items-center gap-2">
+                        <Download size={20} className="text-purple-500" />
+                        Export Spritesheet
+                      </h2>
+                      <button 
+                        onClick={() => setShowExport(false)}
+                        className="p-2 hover:bg-zinc-800 rounded-full text-zinc-500 transition-colors"
+                      >
+                        <X size={20} />
+                      </button>
+                    </div>
+                    <div className="p-8">
+                      <ExportPanel 
+                        frames={frames.filter(f => selectedIds.has(f.id))} 
+                        settings={settings} 
+                      />
+                    </div>
+                  </motion.div>
+                </div>
+              )}
+            </AnimatePresence>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
